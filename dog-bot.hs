@@ -23,7 +23,7 @@ import Control.Lens
   )
 import Control.Lens.Operators ((<&>), (^.), (^..), (^?))
 import Control.Lens.TH (makeClassy)
-import Control.Logging (LogLevel (..), setLogTimeFormat, withStderrLogging)
+import Control.Logging (LogLevel (..), setLogLevel, setLogTimeFormat, withStderrLogging)
 import Control.Logging qualified as Logging
 import Control.Monad.Catch
   ( Handler (Handler),
@@ -353,29 +353,39 @@ loadAndProcessEntries =
       -- Entries are not retried once passed, so make the run fail visibly instead.
       when (failed > 0) . liftIO . ioError . userError $ show failed <> " of " <> show (length es) <> " entries failed, see the log"
 
-processEntry :: forall m e. (MonadIO m, MonadCatch m, MonadMask m, MonadReader e m, HasMyEnv e) => Int -> Entry -> m Bool
+processEntry :: (MonadIO m, MonadMask m, MonadReader e m, HasMyEnv e) => Int -> Entry -> m Bool
 processEntry i (Entry _ eLink) = do
-  r <- try @m @SomeException $ do
-    liftIO . Logging.loggingLogger LevelInfo "dogbot" $ "Processing link " <> show i <> ": " <> Text.unpack eLink
+  liftIO . Logging.loggingLogger LevelInfo "dogbot" $ "Processing link " <> show i <> ": " <> Text.unpack eLink
+  ok <- attempt ("process entry with link " <> eLink) $ do
     d <- loadDetailsAndExtract eLink
     -- Every listing has a profile; none parsed means the detail page layout changed.
     when (Map.null (detailsProfile d)) . liftIO . ioError . userError $ "No profile found on detail page " <> Text.unpack eLink
     if checkDetail d
-      then do
-        void $ try @m @SomeException $ do
-          liftIO . Logging.loggingLogger LevelInfo "dogbot" $ "Loaded detail: " <> show d
-          sendPics d
-          unless (null (detailsVideos d)) $ sendVideos d
-        sendLink d
+      then sendEntry d
       else liftIO . Logging.loggingLogger LevelDebug "dogbot" $ "Skipping details: " <> show d
-  case r of
-    Left e -> do
+  when ok . liftIO . Logging.loggingLogger LevelInfo "dogbot" . Text.unpack $ "Finished processing entry: " <> eLink
+  pure ok
+
+-- A failed album must not keep the other album or the link from going out,
+-- but the entry still counts as failed.
+sendEntry :: (MonadIO m, MonadMask m, MonadReader e m, HasMyEnv e) => Details -> m ()
+sendEntry d = do
+  liftIO . Logging.loggingLogger LevelInfo "dogbot" $ "Loaded detail: " <> show d
+  picsOk <- attempt ("send pictures for " <> detailsUri d) (sendPics d)
+  videosOk <- attempt ("send videos for " <> detailsUri d) (unless (null (detailsVideos d)) (sendVideos d))
+  sendLink d
+  unless (picsOk && videosOk) . liftIO . ioError $ userError "Sending media failed"
+
+-- Logs a failure instead of propagating it. Telegram exceptions embed the bot
+-- token in the request URL, hence the redaction.
+attempt :: forall m e. (MonadIO m, MonadCatch m, MonadReader e m, HasMyEnv e) => Text -> m () -> m Bool
+attempt what act =
+  try @m @SomeException act >>= \case
+    Right () -> pure True
+    Left err -> do
       token <- view envToken
-      liftIO . Logging.loggingLogger LevelError "dogbot" . Text.unpack . redactToken token $ "Failed to process entry with link: " <> eLink <> "\n" <> Text.pack (show e)
+      liftIO . Logging.loggingLogger LevelError "dogbot" . Text.unpack . redactToken token $ "Failed to " <> what <> ": " <> Text.pack (show err)
       pure False
-    Right () -> do
-      liftIO . Logging.loggingLogger LevelInfo "dogbot" . Text.unpack $ "Finished processing entry: " <> eLink
-      pure True
 
 -- Committed back to the repo by the workflow after each run.
 stateFile :: FilePath
@@ -588,8 +598,9 @@ withToken action = do
 
 -- Tests
 
+-- Logging calls error outside withStderrLogging; errors only, to keep the test output readable.
 runTests :: IO ()
-runTests = defaultMain tests
+runTests = withStderrLogging $ setLogLevel LevelError >> defaultMain tests
 
 tests :: TestTree
 tests = testGroup "Tests" [unitTests]
@@ -652,6 +663,17 @@ unitTests =
       testCase "Redact token from log messages" $ do
         redactToken (Token "123:abc") "https://api.telegram.org/bot123:abc/sendMessage" @?= "https://api.telegram.org/bot<redacted>/sendMessage"
         redactToken (Token "") "unchanged" @?= "unchanged",
+      testCase "attempt reports success and failure without throwing" $ do
+        env <- testEnv
+        ok <- runReaderT (attempt "succeed" (pure ())) env
+        failed <- runReaderT (attempt "fail" (liftIO (ioError (userError "boom")))) env
+        (ok, failed) @?= (True, False),
+      testCase "A failed album still sends the link but fails the entry" $ do
+        env <- testEnv
+        -- An invalid URL fails at once; a reachable-but-failing one would wait out the retries.
+        let d = Details "u" (Just "Bella") ["not a url"] [DirectVideo "not a url either"] (Map.fromList [("Rasse", "Mischling")]) Nothing
+        r <- try @IO @SomeException (runReaderT (sendEntry d) env)
+        either show (const "no error") r @?= "user error (Sending media failed)",
       testCase "Allow details without race" $ do
         let d = Details "some-uri" Nothing [] [] Map.empty Nothing
         checkDetail d @?= True,
@@ -663,3 +685,7 @@ unitTests =
 -- Fixtures are raw site responses, which are Latin-1.
 fixture :: FilePath -> IO Lazy.Text
 fixture f = decodeLatin1 <$> BS.readFile ("fixtures" </> f)
+
+-- Dry run, so nothing reaches Telegram.
+testEnv :: IO MyEnv
+testEnv = MyEnv (Token "123:abc") (ChatId "chat") <$> newTokenBucket <*> Sess.newAPISession <*> Sess.newAPISession <*> pure True

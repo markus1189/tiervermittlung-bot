@@ -193,8 +193,10 @@ Edit `forbiddenKeywords` list in `checkDetail` function. Matching is case-insens
 - Custom helpers: `matchId`, `matchClass`, `matchAttr` for element selection
 
 **Error handling:**
-- `try @m @SomeException` catches all exceptions per entry
-- Individual entry failures don't stop batch processing
+- Never `try` and discard: wrap a step in `attempt`, which logs the token-redacted error and returns `Bool`
+- Individual entry failures don't stop batch processing; any failed entry fails the run at the end
+- `sendEntry`: a failed photo or video album still lets the other album and the link go out, then fails the entry
+- `Control.Logging` errors when used outside `withStderrLogging`; tests run inside it too
 - Logging at multiple levels (Debug, Info, Error) with `Control.Logging`
 
 **Testing:**
