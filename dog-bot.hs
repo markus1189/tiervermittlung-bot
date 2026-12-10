@@ -30,6 +30,7 @@ import Control.Monad.Catch
     MonadCatch,
     MonadMask,
     SomeException,
+    throwM,
     try,
   )
 import Control.Monad.IO.Class (MonadIO (..))
@@ -45,7 +46,7 @@ import Data.Aeson.Types (Pair)
 import Data.Char (isAlpha)
 import Data.ByteString.Lazy qualified as BS
 import Data.Foldable (for_)
-import Data.List (find, partition)
+import Data.List (find)
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
@@ -156,100 +157,35 @@ buildTelegramUri op = do
   pure $ "https://api.telegram.org/bot" <> Text.unpack token <> "/" <> op
 
 sendPics :: (MonadMask m, MonadIO m, MonadReader e m, HasMyEnv e) => Details -> m ()
-sendPics d =
-  unless (null (detailsPics d)) $
-    withSystemTempDirectory "tiervermittlung-photos" $ \tmpDir -> do
-      ChatId chatId <- view envChatId
-      liftIO . Logging.loggingLogger LevelInfo "dogbot.telegram.sendPics" . Text.unpack $ "Sending pictures for " <> detailsUri d
-      picParts <- for (detailsPics d) $ \pic -> do
-        let name = mediaName pic
-            fp = tmpDir </> Text.unpack name
-        dl <- downloadImage (Text.unpack pic)
-        _ <- liftIO $ BS.writeFile (tmpDir </> Text.unpack name) dl
-        pure $ Wreq.partFile name fp
-      let mediaJson =
-            toJSON $
-              map
-                ( ( \n ->
-                      object
-                        ( [ "type" .= ("photo" :: String),
-                            "media" .= ("attach://" <> n)
-                          ]
-                            ++ captionParts d
-                        )
-                  )
-                    . mediaName
-                )
-                (detailsPics d)
-          parts =
-            [ Wreq.partString "chat_id" chatId,
-              Wreq.partText "disable_notification" "true",
-              Wreq.partLBS "media" (Aeson.encode mediaJson)
-            ]
-              ++ picParts
-      liftIO $ do
-        Logging.loggingLogger LevelDebug "dogbot.telegram.pics" (Text.unpack (decodeUtf8 (BS.toStrict (Aeson.encode mediaJson))))
-        Logging.loggingLogger LevelDebug "dogbot.telegram.pics" ("Number of parts: " <> show (length parts))
-      telegramSendMediaGroup parts
+sendPics d = sendAlbum "photo" (detailsPics d) d
 
 sendVideos :: (MonadMask m, MonadIO m, MonadReader e m, HasMyEnv e) => Details -> m ()
 sendVideos d = do
-  ChatId chatId <- view envChatId
-  let (directVideos, youtubeVideos) =
-        partition
-          ( \case
-              YoutubeVideo _ -> False
-              DirectVideo _ -> True
-          )
-          (detailsVideos d)
-  for_ youtubeVideos $ \case
-    YoutubeVideo theUri -> do
-      telegramSendMessage (ChatId chatId) (maybe "" (\t -> escapeHtml t <> ": ") (detailsTitle d) <> escapeHtml theUri)
-    DirectVideo _ -> pure ()
+  chatId <- view envChatId
+  for_ [u | YoutubeVideo u <- detailsVideos d] $ \u ->
+    telegramSendMessage chatId (maybe "" (\t -> escapeHtml t <> ": ") (detailsTitle d) <> escapeHtml u)
+  sendAlbum "video" [u | DirectVideo u <- detailsVideos d] d
 
-  unless (null directVideos) $ do
-    withSystemTempDirectory "tiervermittlung-videos" $ \tmpDir -> do
-      liftIO . Logging.loggingLogger LevelInfo "dogbot.telegram.sendVideos" . Text.unpack $ "Sending videos for " <> detailsUri d <> "\n"
-      let videoNames =
-            concatMap
-              ( \case
-                  YoutubeVideo _ -> []
-                  DirectVideo u -> [mediaName u]
-              )
-              (detailsVideos d)
-      videoParts <- for directVideos $ \video -> do
-        case video of
-          YoutubeVideo videoUri -> do
-            let name = mediaName videoUri
-            pure $ Wreq.partText name videoUri
-          DirectVideo videoUri -> do
-            let name = mediaName videoUri
-                fp = tmpDir </> Text.unpack name
-            dl <- downloadImage (Text.unpack videoUri)
-            _ <- liftIO $ BS.writeFile (tmpDir </> Text.unpack name) dl
-            pure $ Wreq.partFile name fp
-      let mediaJson =
-            toJSON $
-              map
-                ( ( \n ->
-                      object
-                        ( [ "type" .= ("video" :: String),
-                            "media" .= ("attach://" <> n)
-                          ]
-                            ++ captionParts d
-                        )
-                  )
-                    . mediaName
-                )
-                videoNames
-          parts =
-            [ Wreq.partString "chat_id" chatId,
-              Wreq.partText "disable_notification" "true",
-              Wreq.partLBS "media" (Aeson.encode mediaJson)
-            ]
-              ++ videoParts
-      liftIO $ Logging.loggingLogger LevelDebug "dogbot.telegram.videos" (Text.unpack (decodeUtf8 (BS.toStrict (Aeson.encode mediaJson))))
-      telegramSendMediaGroup parts
+-- Downloads the media and sends them as one Telegram media group of the given type.
+sendAlbum :: (MonadMask m, MonadIO m, MonadReader e m, HasMyEnv e) => Text -> [Text] -> Details -> m ()
+sendAlbum mediaType urls d =
+  unless (null urls) $
+    withSystemTempDirectory "tiervermittlung-media" $ \tmpDir -> do
+      ChatId chatId <- view envChatId
+      liftIO . Logging.loggingLogger LevelInfo "dogbot.telegram.sendAlbum" . Text.unpack $ "Sending " <> mediaType <> "s for " <> detailsUri d
+      downloaded <- fmap catMaybes . for urls $ \u -> do
+        let name = mediaName u
+            fp = tmpDir </> Text.unpack name
+        downloadMedia (Text.unpack u) >>= traverse (\dl -> liftIO (BS.writeFile fp dl) >> pure (name, Wreq.partFile name fp))
+      unless (null downloaded) $ do
+        let mediaJson = toJSON [object (["type" .= mediaType, "media" .= ("attach://" <> n)] ++ captionParts d) | (n, _) <- downloaded]
+        liftIO $ Logging.loggingLogger LevelDebug "dogbot.telegram.sendAlbum" (Text.unpack (decodeUtf8 (BS.toStrict (Aeson.encode mediaJson))))
+        telegramSendMediaGroup $
+          [ Wreq.partString "chat_id" chatId,
+            Wreq.partText "disable_notification" "true",
+            Wreq.partLBS "media" (Aeson.encode mediaJson)
+          ]
+            ++ map snd downloaded
 
 checkDetail :: Details -> Bool
 checkDetail d = maybe True (not . (\t -> any (`Text.isInfixOf` t) forbiddenKeywords) . Text.toLower) $ detailsRace d
@@ -529,11 +465,19 @@ matchClass = matchAttr "class"
 mediaName :: Text -> Text
 mediaName = Text.takeWhileEnd (/= '/')
 
-downloadImage :: forall m e. (MonadMask m, MonadIO m, MonadReader e m, HasMyEnv e) => String -> m BS.ByteString
-downloadImage theUri = do
+-- Listings sometimes link media the site no longer has; that is not worth failing the run.
+downloadMedia :: (MonadMask m, MonadIO m, MonadReader e m, HasMyEnv e) => String -> m (Maybe BS.ByteString)
+downloadMedia theUri = do
   liftIO $ Logging.loggingLogger LevelDebug "dogbot.download" $ "Downloading: " <> theUri
   s <- view envTiervermittlungSession
-  withRetry (liftIO $ Sess.get s theUri <&> view responseBody)
+  r <- try (withRetry (liftIO $ Sess.get s theUri <&> view responseBody))
+  case r of
+    Right body -> pure (Just body)
+    Left (HttpExceptionRequest _ (StatusCodeException resp _))
+      | statusCode (responseStatus resp) == 404 -> do
+          liftIO $ Logging.loggingLogger LevelWarn "dogbot.download" $ "Skipping missing media (404): " <> theUri
+          pure Nothing
+    Left e -> throwM e
 
 withRetry :: (MonadIO m, MonadMask m, MonadReader e m, HasMyEnv e) => m a -> m a
 withRetry action = do
