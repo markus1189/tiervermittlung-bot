@@ -2,7 +2,8 @@ name: "Run haskell bot"
 on:
   workflow_dispatch:
   schedule:
-    - cron: '30 3 * * *'
+    # Off the full and half hour, where GitHub delays schedules most.
+    - cron: '17 5,17 * * *'
 concurrency:
   group: run-bot
 permissions:

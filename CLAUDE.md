@@ -7,7 +7,7 @@ This file provides guidance to coding agents when working with code in this repo
 A Telegram bot that scrapes dog adoption listings from tiervermittlung.de, filters based on breed preferences, and sends daily notifications with photos, videos, and links. Single-file Haskell application (~650 lines) with embedded tests.
 
 **Key behavior:**
-- Runs daily at 3:30 AM via GitHub Actions
+- Runs twice daily (05:17, 17:17 UTC) via GitHub Actions
 - Fetches the listings posted since the last run: those with an id above `last-id.txt`, which the workflow commits back after each run
 - Filters out specific breeds (englisch setter, bracke, malteser, dackel)
 - Sends media groups (photos/videos) and links to configured Telegram chat
@@ -212,12 +212,12 @@ Edit `forbiddenKeywords` list in `checkDetail` function. Matching is case-insens
 ## GitHub Actions
 
 **run-bot-haskell.yml:**
-- Schedule: Daily at 3:30 AM UTC (GitHub often starts it hours late; harmless, since state is the last id, not a date)
+- Schedule: 05:17 and 17:17 UTC (GitHub often starts it hours late; harmless, since state is the last id, not a date)
 - Manual trigger: `workflow_dispatch`
 - Builds (typechecks), runs `nix run` with secrets from GitHub, then commits `last-id.txt` (`[skip ci]`), also after a failed run
 
 **upgrade.yml:**
-- Schedule: Daily at 2:30 AM UTC (staggered an hour before the bot run)
+- Schedule: Daily at 2:30 AM UTC
 - Auto-updates flake.lock, builds, and commits changes
 - Ensures dependencies stay current
 
