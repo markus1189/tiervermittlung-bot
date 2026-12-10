@@ -10,7 +10,6 @@
 
 module Main where
 
-import Control.Applicative (Alternative ((<|>)))
 import Control.Concurrent.TokenBucket (TokenBucket, newTokenBucket, tokenBucketWait)
 import Control.Lens
   ( filtered,
@@ -18,7 +17,6 @@ import Control.Lens
     only,
     preview,
     to,
-    toListOf,
     universe,
     view,
     _Just,
@@ -44,18 +42,19 @@ import Data.Aeson (KeyValue ((.=)), ToJSON (toJSON), object)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Lens (key, _String)
 import Data.Aeson.Types (Pair)
+import Data.Char (isAlpha)
 import Data.ByteString.Lazy qualified as BS
 import Data.Foldable (for_)
 import Data.List (find, partition)
 import Data.Map (Map)
 import Data.Map qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, isJust, mapMaybe, maybeToList)
+import Data.Maybe (catMaybes, fromMaybe, mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as Text
 import Data.Text.Encoding (decodeUtf8)
+import Data.Text.IO qualified as TIO
 import Data.Text.Lazy qualified as Lazy
 import Data.Text.Lazy.Encoding (decodeLatin1)
-import Data.Time (Day, defaultTimeLocale, getZonedTime, localDay, parseTimeM, zonedTimeToLocalTime)
 import Data.Traversable (for)
 import Network.HTTP.Client
   ( HttpException (HttpExceptionRequest),
@@ -67,23 +66,24 @@ import Network.HTTP.Types.Status (Status (statusCode))
 import Network.Wreq (responseBody)
 import Network.Wreq qualified as Wreq
 import Network.Wreq.Session qualified as Sess
+import System.Directory (doesFileExist)
 import System.Environment (getArgs, getEnv, lookupEnv, withArgs)
 import System.FilePath ((</>))
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, defaultMain, testGroup)
-import Test.Tasty.HUnit (assertFailure, testCase, (@?=))
+import Test.Tasty.HUnit (testCase, (@?=))
 import Text.Read (readMaybe)
 import Text.Taggy.Lens
   ( Element,
     HasContent (contents),
     HasElement (element),
-    allNamed,
     attr,
     html,
     named,
   )
+import Text.Taggy.DOM (Node (..))
 import Text.Taggy.Lens qualified as Taggy
-import Control.Monad (unless, void)
+import Control.Monad (unless, void, when)
 
 uri :: String
 uri = "https://www.tiervermittlung.de/cgi-bin/haustier/db.cgi?db=hunde5&uid=default&ID=&Tierart=Hund&Rasse=&Groesse=&Geschlecht=weiblich&Alter-gt=3&Alter-lt=15.1&Zeitwert=Monate&Titel=&Name=&Staat=&Land=&PLZ=&PLZ-gt=&PLZ-lt=&Ort=&Grund=&Halter=&Notfall=&Chiffre=&keyword=&Date=&referer=&Nachricht=&E1=&E2=&E3=&E4=&E5=&E6=&E7=&E8=&E9=&E10=&mh=150&sb=0&so=descend&ww=&searchinput=&layout=&Bild=&video_only=&String_Rasse=&view_records=Suchen"
@@ -103,7 +103,9 @@ data MyEnv = MyEnv
 
 makeClassy ''MyEnv
 
-data Entry = Entry {entryDay :: Day, entryLink :: Text} deriving (Show, Eq, Ord)
+-- Listing ids grow with posting time (checked against the runs of 2026-12-03..07),
+-- so the highest id sent so far is all the state needed to find new listings.
+data Entry = Entry {entryId :: Int, entryLink :: Text} deriving (Show, Eq, Ord)
 
 data Details = Details
   { detailsUri :: Text,
@@ -272,14 +274,8 @@ escapeHtml =
 normalizeWs :: Text -> Text
 normalizeWs = Text.unwords . Text.words
 
--- Tierart embeds the size class, e.g. "Hund (30 bis 50 cm)" -> "30–50 cm".
 dogSize :: Details -> Maybe Text
-dogSize d = do
-  tierart <- Map.lookup "Tierart" (detailsProfile d)
-  let inParens = Text.takeWhile (/= ')') . Text.drop 1 . snd $ Text.breakOn "(" tierart
-  if Text.null inParens
-    then Nothing
-    else Just (Text.replace " bis " "–" (normalizeWs inParens))
+dogSize = fmap (Text.replace " bis " "–" . normalizeWs) . Map.lookup "Größe" . detailsProfile
 
 -- Bold, HTML-escaped title used as the caption of a media group's first item.
 captionParts :: Details -> [Pair]
@@ -340,19 +336,30 @@ runStack act = withStderrLogging $ do
   runReaderT act theEnv
 
 loadAndProcessEntries :: (MonadReader e m, MonadIO m, MonadMask m, HasMyEnv e) => m ()
-loadAndProcessEntries = do
-  yesterday <- liftIO getYesterday
-  chatId <- view envChatId
-  telegramSendMessage chatId $ "🐶 <b>Hunde vom " <> Text.pack (show yesterday) <> "</b>"
-  es <- filter (\(Entry eDay _) -> eDay == yesterday) <$> loadEntries
-  liftIO . Logging.loggingLogger LevelInfo "dogbot" $ "Processing started for day=" <> show yesterday <> " with " <> show (length es) <> " entries"
-  for_ ([1 ..] `zip` es) $ uncurry processEntry
+loadAndProcessEntries =
+  liftIO readLastId >>= \case
+    Nothing -> do
+      newest <- maximum . map entryId <$> loadEntries 1
+      saveLastId newest
+      liftIO . Logging.loggingLogger LevelInfo "dogbot" $ "No " <> stateFile <> " yet: starting after the newest listing id=" <> show newest <> ", nothing sent"
+    Just lastId -> do
+      es <- loadNewEntries lastId
+      liftIO . Logging.loggingLogger LevelInfo "dogbot" $ "Processing " <> show (length es) <> " entries newer than id=" <> show lastId
+      chatId <- view envChatId
+      unless (null es) $
+        telegramSendMessage chatId $ "🐶 <b>" <> Text.pack (show (length es)) <> " neue Anzeigen</b>"
+      oks <- for ([1 ..] `zip` es) $ \(i, e) -> processEntry i e <* saveLastId (entryId e)
+      let failed = length (filter not oks)
+      -- Entries are not retried once passed, so make the run fail visibly instead.
+      when (failed > 0) . liftIO . ioError . userError $ show failed <> " of " <> show (length es) <> " entries failed, see the log"
 
-processEntry :: forall m e. (MonadIO m, MonadCatch m, MonadMask m, MonadReader e m, HasMyEnv e) => Int -> Entry -> m ()
+processEntry :: forall m e. (MonadIO m, MonadCatch m, MonadMask m, MonadReader e m, HasMyEnv e) => Int -> Entry -> m Bool
 processEntry i (Entry _ eLink) = do
   r <- try @m @SomeException $ do
     liftIO . Logging.loggingLogger LevelInfo "dogbot" $ "Processing link " <> show i <> ": " <> Text.unpack eLink
     d <- loadDetailsAndExtract eLink
+    -- Every listing has a profile; none parsed means the detail page layout changed.
+    when (Map.null (detailsProfile d)) . liftIO . ioError . userError $ "No profile found on detail page " <> Text.unpack eLink
     if checkDetail d
       then do
         void $ try @m @SomeException $ do
@@ -365,31 +372,72 @@ processEntry i (Entry _ eLink) = do
     Left e -> do
       token <- view envToken
       liftIO . Logging.loggingLogger LevelError "dogbot" . Text.unpack . redactToken token $ "Failed to process entry with link: " <> eLink <> "\n" <> Text.pack (show e)
-    Right () -> liftIO . Logging.loggingLogger LevelInfo "dogbot" . Text.unpack $ "Finished processing entry: " <> eLink
+      pure False
+    Right () -> do
+      liftIO . Logging.loggingLogger LevelInfo "dogbot" . Text.unpack $ "Finished processing entry: " <> eLink
+      pure True
 
-getYesterday :: IO Day
-getYesterday = pred . localDay . zonedTimeToLocalTime <$> getZonedTime
+-- Committed back to the repo by the workflow after each run.
+stateFile :: FilePath
+stateFile = "last-id.txt"
 
-extractDate :: Element -> Maybe Text
-extractDate e = e ^? to universe . traverse . filteredBy (matchId "Datum_Results") . contents
+readLastId :: IO (Maybe Int)
+readLastId = do
+  exists <- doesFileExist stateFile
+  if not exists
+    then pure Nothing
+    else do
+      content <- TIO.readFile stateFile
+      maybe (ioError (userError ("Cannot parse " <> stateFile <> ": " <> show content))) (pure . Just) (readMaybe (Text.unpack (Text.strip content)))
 
-extractLink :: Element -> Maybe Text
-extractLink e = e ^? to universe . traverse . filteredBy (matchId "Titel_Results") . to universe . traverse . named (only "a") . attr "href" . _Just
+-- Dry runs leave the state alone so they can be repeated.
+saveLastId :: (MonadIO m, MonadReader e m, HasMyEnv e) => Int -> m ()
+saveLastId i = do
+  dryRun <- view envDryRun
+  unless dryRun . liftIO $ writeFile stateFile (show i <> "\n")
 
-parseDate :: Text -> Maybe Day
-parseDate = parseTimeM False defaultTimeLocale "%-d.%-m.%Y" . Text.unpack
+-- 100 listings per page; the cap bounds a backlog after a long outage.
+maxPages :: Int
+maxPages = 5
 
-loadEntries :: (MonadIO m, MonadMask m, MonadReader e m, HasMyEnv e) => m [Entry]
-loadEntries = do
+loadNewEntries :: (MonadIO m, MonadMask m, MonadReader e m, HasMyEnv e) => Int -> m [Entry]
+loadNewEntries lastId = go 1 []
+  where
+    go page acc = do
+      es <- loadEntries page
+      let acc' = acc ++ es
+      if any ((> lastId) . entryId) es && page < maxPages
+        then go (page + 1) acc'
+        else do
+          when (page == maxPages) . liftIO . Logging.loggingLogger LevelWarn "dogbot" $ "Stopped at page " <> show maxPages <> ", older new listings are skipped"
+          pure (newEntries lastId acc')
+
+-- Oldest first, so a run that dies midway resumes where it stopped.
+-- Pages overlap by a listing, hence the dedupe.
+newEntries :: Int -> [Entry] -> [Entry]
+newEntries lastId = Map.elems . Map.fromList . map (\e -> (entryId e, e)) . filter ((> lastId) . entryId)
+
+searchUri :: Int -> String
+searchUri page = uri <> "&nh=" <> show page
+
+loadEntries :: (MonadIO m, MonadMask m, MonadReader e m, HasMyEnv e) => Int -> m [Entry]
+loadEntries page = do
   s <- view envTiervermittlungSession
-  liftIO $ Logging.loggingLogger @Text LevelDebug "dogbot" "Loading entries"
-  r <- withRetry (liftIO $ Sess.get s uri)
-  let rBody = decodeLatin1 $ r ^. responseBody
-  pure (extractEntries rBody)
+  liftIO . Logging.loggingLogger LevelDebug "dogbot" $ "Loading entries, page " <> show page
+  r <- withRetry (liftIO $ Sess.get s (searchUri page))
+  let es = extractEntries (decodeLatin1 (r ^. responseBody))
+  -- The first page always has listings; none means the search page layout changed.
+  when (page == 1 && null es) . liftIO . ioError $ userError "No listings found on the search page"
+  pure es
 
+extractEntries :: Lazy.Text -> [Entry]
 extractEntries body =
-  mapMaybe (\e -> Entry <$> (extractDate e >>= parseDate) <*> extractLink e) $
-    body ^.. html . to universe . traverse . element . filtered (\n -> isJust (n ^? matchId "Item_Results"))
+  mapMaybe toEntry $ body ^.. html . to universe . traverse . element . named (only "div") . filtered (hasClass "card")
+  where
+    toEntry e =
+      Entry
+        <$> (e ^? attr "id" . _Just >>= readMaybe . Text.unpack)
+        <*> (e ^? to universe . traverse . named (only "a") . attr "href" . _Just)
 
 loadDetailsAndExtract :: (MonadIO m, MonadMask m, MonadReader e m, HasMyEnv e) => Text -> m Details
 loadDetailsAndExtract detailUri = do
@@ -398,32 +446,66 @@ loadDetailsAndExtract detailUri = do
   pure $ extractDetails detailUri body
 
 extractDetails :: Text -> Lazy.Text -> Details
-extractDetails detailUri body = Details detailUri (extractTitle body) (extractPics body) videos profile attributes
-  where
-    videos = extractYoutubeVideos body ++ extractEmbeddedVideos body
-    profile = extractProfileAttrs body
-    attributes = extractAttributes body
+extractDetails detailUri body = Details detailUri (extractTitle body) (extractPics body) (extractVideos body) (extractProfileAttrs body) (extractAttributes body)
 
-extractProfileAttrs = Map.fromList . mapMaybe (\row -> (,) <$> getRowKey row <*> (getRowValue1 row <|> getRowValue2 row)) . getRows
+-- #daten is a flat run of "<b>Key:</b> value<br>" pairs. taggy nests everything after a
+-- bare <br> inside it (up to the end of the page), so close them first.
+extractProfileAttrs :: Lazy.Text -> Map Text Text
+extractProfileAttrs body =
+  Map.fromList . pairs $ Lazy.replace "<br>" "<br/>" body ^.. html . to universe . traverse . element . filteredBy (matchId "daten") . Taggy.children . traverse
   where
-    getRows = toListOf (html . to universe . traverse . Text.Taggy.Lens.element . filteredBy (matchClass "table_tr_daten_item"))
-    getRowKey = fmap (Text.dropWhileEnd (== ':')) . preview (to universe . traverse . filteredBy (matchClass "table_td_daten_item_1") . Taggy.children . traverse . Taggy.contents)
-    getRowValue1 = fmap (Text.dropWhileEnd (== ':')) . preview (to universe . traverse . filteredBy (matchClass "table_td_daten_item_2") . Taggy.children . traverse . Taggy.contents)
-    getRowValue2 = fmap (Text.dropWhileEnd (== ':')) . preview (to universe . traverse . filteredBy (matchClass "table_td_daten_item_2") . Taggy.contents)
+    isKey = \case
+      NodeElement e -> e ^. Taggy.name == "b"
+      NodeContent _ -> False
+    pairs = \case
+      NodeElement b : rest | isKey (NodeElement b) ->
+        let (valueNodes, rest') = break isKey rest
+            k = renameKey . Text.dropWhileEnd (== ':') . Text.strip . Text.concat $ b ^.. contents
+            v = normalizeWs (Text.concat (map nodeText valueNodes))
+         in [(k, v) | not (Text.null v)] ++ pairs rest'
+      _ : rest -> pairs rest
+      [] -> []
+    -- PLZ/Ort's value is wrapped in a maps link.
+    nodeText = \case
+      NodeContent t -> t
+      NodeElement e -> Text.concat (e ^.. to universe . traverse . contents)
+    -- checkDetail and linkMessage predate the site's 2026-12 rename.
+    renameKey = \case
+      "Rasse/Gattung" -> "Rasse"
+      k -> k
 
-extractAttributes = fmap Text.strip . preview (html . to universe . traverse . element . filteredBy (matchId "Eigenschaften_Item") . contents)
+extractAttributes :: Lazy.Text -> Maybe Text
+extractAttributes body =
+  case body ^.. html . to universe . traverse . element . filtered (hasClass "dk-eig") . contents of
+    [] -> Nothing
+    -- Each chip is prefixed with a check mark ("✓ kinderlieb").
+    chips -> Just (Text.intercalate ", " (map (Text.strip . Text.dropWhile (not . isAlpha)) chips))
 
 extractTitle :: Lazy.Text -> Maybe Text
 extractTitle = fmap Text.strip . preview (html . to universe . traverse . element . filteredBy (matchClass "Daten_Item_H1") . contents)
 
+-- Gallery links: pictures carry no rel, videos rel="video" (mp4) or rel="youtube".
+swipeboxLinks :: Lazy.Text -> [(Maybe Text, Text)]
+swipeboxLinks body =
+  [ (Text.strip <$> e ^. attr "rel", h)
+    | e <- body ^.. html . to universe . traverse . element . named (only "a") . filtered (hasClass "swipebox"),
+      Just h <- [e ^. attr "href"]
+  ]
+
 extractPics :: Lazy.Text -> [Text]
-extractPics = toListOf (html . to universe . traverse . element . filteredBy (attr "class" . _Just . only "img_pic_items") . attr "src" . _Just)
+extractPics body = [h | (Nothing, h) <- swipeboxLinks body]
 
-extractYoutubeVideos :: Lazy.Text -> [Video]
-extractYoutubeVideos = map YoutubeVideo . toListOf (html . to universe . traverse . element . filteredBy (matchId "video") . allNamed (only "iframe") . attr "src" . _Just . filtered ("youtube.com" `Text.isInfixOf`))
+extractVideos :: Lazy.Text -> [Video]
+extractVideos = mapMaybe toVideo . swipeboxLinks
+  where
+    toVideo = \case
+      (Just "video", h) -> Just (DirectVideo h)
+      -- youtube.com links get a preview in Telegram, the nocookie domain does not.
+      (Just "youtube", h) -> Just (YoutubeVideo (Text.replace "youtube-nocookie.com" "youtube.com" h))
+      _ -> Nothing
 
-extractEmbeddedVideos :: Lazy.Text -> [Video]
-extractEmbeddedVideos = map DirectVideo . toListOf (html . to universe . traverse . element . named (only "video") . attr "src" . _Just)
+hasClass :: Text -> Element -> Bool
+hasClass c e = maybe False ((c `elem`) . Text.words) (e ^. attr "class")
 
 matchAttr :: (Applicative f) => Text -> Text -> (() -> f ()) -> Element -> f Element
 matchAttr attrName given = attr attrName . _Just . only given
@@ -516,67 +598,46 @@ unitTests :: TestTree
 unitTests =
   testGroup
     "Unit tests"
-    [ testCase "Parse search results" $ do
-        input <- decodeLatin1 <$> BS.readFile "fixtures/search.html"
-        let entries = extractEntries input
-        length entries @?= 150,
-      testCase "Parse entry without video" $ do
-        input <- decodeLatin1 <$> BS.readFile "fixtures/no-video.html"
-        let theUri = "some-uri"
-            details = extractDetails theUri input
-            pics = detailsPics details
-        assertDetails theUri (Just "Taya") 5 0 details
-        detailsRace details @?= Just "Mischling  (Mischling)"
-        pics
-          @?= [ "https://www.tiervermittlung.de/cgi-bin/haustier/items/1492551/pics/j1492551.pic",
-                "https://www.tiervermittlung.de/cgi-bin/haustier/items/1492551/pics/j1492551-1.pic",
-                "https://www.tiervermittlung.de/cgi-bin/haustier/items/1492551/pics/j1492551-2.pic",
-                "https://www.tiervermittlung.de/cgi-bin/haustier/items/1492551/pics/j1492551-3.pic",
-                "https://www.tiervermittlung.de/cgi-bin/haustier/items/1492551/pics/j1492551-4.pic"
+    [ testCase "Parse search result cards" $ do
+        entries <- extractEntries <$> fixture "search.html"
+        length entries @?= 100
+        take 2 entries
+          @?= [ Entry 2985433 "https://www.tiervermittlung.de/details.pl?IDin=2985433",
+                Entry 2952437 "https://www.tiervermittlung.de/details.pl?IDin=2952437"
               ],
+      testCase "New entries are newer than the last id, deduplicated, oldest first" $ do
+        let e i = Entry i (Text.pack (show i))
+        newEntries 10 [e 30, e 5, e 20, e 10, e 20, e 11] @?= [e 11, e 20, e 30]
+        newEntries 30 [e 30, e 5] @?= [],
       testCase "Parse entry with direct video" $ do
-        input <- decodeLatin1 <$> BS.readFile "fixtures/video-direct.html"
-        let theUri = "some-uri"
-            details = extractDetails theUri input
-        assertDetails theUri (Just "Carolina") 3 1 details
-        detailsRace details @?= Just "Mischling  (Mischling)"
-        let video = head (detailsVideos details)
-        case video of
-          YoutubeVideo _ -> assertFailure "Not a direct video"
-          DirectVideo u -> u @?= "https://www.tiervermittlung.de/cgi-bin/haustier/items/1492553/video/1492553.mp4",
+        d <- extractDetails "u" <$> fixture "detail-video-direct.html"
+        detailsTitle d @?= Just "🩷𝗠𝗔𝗥𝗜𝗘 🩷"
+        detailsPics d
+          @?= [ "https://www.tiervermittlung.de/cgi-bin/haustier/items/2985433/pics/j2985433.pic",
+                "https://www.tiervermittlung.de/cgi-bin/haustier/items/2985433/pics/j2985433-1.pic",
+                "https://www.tiervermittlung.de/cgi-bin/haustier/items/2985433/pics/j2985433-2.pic"
+              ]
+        detailsVideos d @?= [DirectVideo "https://www.tiervermittlung.de/cgi-bin/haustier/items/2985433/video/2985433.mp4"]
+        detailsRace d @?= Just "Mischling (Mischling)"
+        detailsAge d @?= Just "8 Monate"
+        dogSize d @?= Just "30–50 cm",
       testCase "Parse entry with youtube video" $ do
-        input <- decodeLatin1 <$> BS.readFile "fixtures/video-youtube.html"
-        let theUri = "some-uri"
-            details = extractDetails theUri input
-        assertDetails theUri (Just "Tilike ist sehr lieb und aktiv !") 5 1 details
-        detailsRace details @?= Just "Mischling  (Mischling)"
-        let video = head (detailsVideos details)
-        case video of
-          YoutubeVideo u -> u @?= "https://www.youtube.com/embed/OsJmeXTq-uA?hl=de&fs=1&autoplay=0&rel=0"
-          DirectVideo _ -> assertFailure "Not a youtube video",
+        d <- extractDetails "u" <$> fixture "detail-video-youtube.html"
+        length (detailsPics d) @?= 5
+        detailsVideos d @?= [YoutubeVideo "https://www.youtube.com/watch?v=PZ_E08MAFEM&hl=de&fs=1&autoplay=0&rel=0"]
+        detailsAge d @?= Just "5 Monate (geb. 01.07.2026)",
+      testCase "Parse entry without video into a full link card" $ do
+        d <- extractDetails "https://www.tiervermittlung.de/details.pl?IDin=2952437" <$> fixture "detail-plz.html"
+        length (detailsPics d) @?= 5
+        detailsVideos d @?= []
+        Map.keys (detailsProfile d) @?= ["Alter", "Aufenthalt", "Bundesland", "Geschlecht", "Größe", "Land", "Name", "PLZ/Ort", "Rasse", "Tierart"]
+        linkMessage d
+          @?= "🐕 <b>Abeja - verspielte Junghündin</b>\n🐾 Rhodesian-Ridgeback-Mix\n🎂 10 Monate  •  📏 über 50 cm\n📍 Tierheim, 35102 Lohra-Reimershausen, Deutschland\n✨ kinderlieb, für Familien geeignet, für Senioren geeignet, für Hundeanfänger geeignet, für behinderte Menschen geeignet, verträglich mit Rüden, verträglich mit Hündinnen, verträglich mit Katzen\nhttps://www.tiervermittlung.de/details.pl?IDin=2952437",
       testCase "Extract picture base name" $ do
         mediaName "https://www.tiervermittlung.de/cgi-bin/haustier/items/1492551/pics/j1492551-2.pic" @?= "j1492551-2.pic",
       testCase "Link message includes profile fields" $ do
         let d = Details "https://example.com/dog" (Just "Bella") [] [] (Map.fromList [("Rasse", "Mischling"), ("Alter", "5 Monate"), ("Land", "Deutschland")]) Nothing
         linkMessage d @?= "🐕 <b>Bella</b>\n🐾 Mischling\n🎂 5 Monate\n📍 Deutschland\nhttps://example.com/dog",
-      testCase "Link message is a rich card with size and temperament" $ do
-        let d =
-              Details
-                "https://example.com/rex"
-                (Just "Rex")
-                []
-                []
-                ( Map.fromList
-                    [ ("Tierart", "Hund (30 bis 50 cm)"),
-                      ("Rasse", "Mischling  (Mischling)"),
-                      ("Alter", "5 Monate"),
-                      ("Aufenthalt", "Tierheim"),
-                      ("Land", "Rumänien")
-                    ]
-                )
-                (Just "kinderlieb, verträglich mit Katzen")
-        linkMessage d
-          @?= "🐕 <b>Rex</b>\n🐾 Mischling (Mischling)\n🎂 5 Monate  •  📏 30–50 cm\n📍 Tierheim, Rumänien\n✨ kinderlieb, verträglich mit Katzen\nhttps://example.com/rex",
       testCase "Link message escapes HTML-significant characters" $ do
         let d = Details "https://example.com/d?a=1&b=2" (Just "Tom & Jerry") [] [] Map.empty Nothing
         linkMessage d @?= "🐕 <b>Tom &amp; Jerry</b>\nhttps://example.com/d?a=1&amp;b=2",
@@ -584,10 +645,10 @@ unitTests =
         linkMessage (Details "some-uri" Nothing [] [] Map.empty Nothing) @?= "some-uri",
       testCase "escapeHtml replaces &, <, > without double-escaping" $ do
         escapeHtml "a & b < c > d" @?= "a &amp; b &lt; c &gt; d",
-      testCase "dogSize extracts the size class from Tierart" $ do
-        dogSize (Details "u" Nothing [] [] (Map.fromList [("Tierart", "Hund (30 bis 50 cm)")]) Nothing) @?= Just "30–50 cm"
-        dogSize (Details "u" Nothing [] [] (Map.fromList [("Tierart", "Hund (über 50 cm)")]) Nothing) @?= Just "über 50 cm"
-        dogSize (Details "u" Nothing [] [] (Map.fromList [("Tierart", "Hund")]) Nothing) @?= Nothing,
+      testCase "dogSize shortens the Größe field" $ do
+        dogSize (Details "u" Nothing [] [] (Map.fromList [("Größe", "30 bis 50 cm")]) Nothing) @?= Just "30–50 cm"
+        dogSize (Details "u" Nothing [] [] (Map.fromList [("Größe", "über 50 cm")]) Nothing) @?= Just "über 50 cm"
+        dogSize (Details "u" Nothing [] [] Map.empty Nothing) @?= Nothing,
       testCase "Redact token from log messages" $ do
         redactToken (Token "123:abc") "https://api.telegram.org/bot123:abc/sendMessage" @?= "https://api.telegram.org/bot<redacted>/sendMessage"
         redactToken (Token "") "unchanged" @?= "unchanged",
@@ -599,10 +660,6 @@ unitTests =
         checkDetail (Details "some-uri" Nothing [] [] (Map.fromList [("Rasse", "Ein dackel-hund")]) Nothing) @?= False
     ]
 
-assertDetails :: Text -> Maybe Text -> Int -> Int -> Details -> IO ()
-assertDetails theUri title numPics numVideos details = do
-  detailsUri details @?= theUri
-  detailsTitle details @?= title
-  length (detailsPics details) @?= numPics
-  length (detailsVideos details) @?= numVideos
-  length (detailsProfile details) @?= 6
+-- Fixtures are raw site responses, which are Latin-1.
+fixture :: FilePath -> IO Lazy.Text
+fixture f = decodeLatin1 <$> BS.readFile ("fixtures" </> f)

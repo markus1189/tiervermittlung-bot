@@ -5,6 +5,8 @@ on:
     - cron: '30 3 * * *'
 concurrency:
   group: run-bot
+permissions:
+  contents: write
 jobs:
   run-bot:
     runs-on: ubuntu-latest
@@ -20,3 +22,15 @@ jobs:
       env:
         TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    # The bot advances last-id.txt per sent listing, so save it even when the run
+    # failed midway; otherwise the next run would send those listings again.
+    - name: Save state
+      if: ${{ !cancelled() }}
+      run: |
+        git config user.name "GitHub Actions Bot"
+        git config user.email "<>"
+        git add last-id.txt
+        git diff --cached --quiet && exit 0
+        git commit -m "Update last sent listing id [skip ci]"
+        git pull --rebase
+        git push

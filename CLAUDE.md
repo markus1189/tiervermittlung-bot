@@ -4,11 +4,11 @@ This file provides guidance to coding agents when working with code in this repo
 
 ## Project Overview
 
-A Telegram bot that scrapes dog adoption listings from tiervermittlung.de, filters based on breed preferences, and sends daily notifications with photos, videos, and links. Single-file Haskell application (~490 lines) with embedded tests.
+A Telegram bot that scrapes dog adoption listings from tiervermittlung.de, filters based on breed preferences, and sends daily notifications with photos, videos, and links. Single-file Haskell application (~650 lines) with embedded tests.
 
 **Key behavior:**
 - Runs daily at 3:30 AM via GitHub Actions
-- Fetches yesterday's dog listings from tiervermittlung.de
+- Fetches the listings posted since the last run: those with an id above `last-id.txt`, which the workflow commits back after each run
 - Filters out specific breeds (englisch setter, bracke, malteser, dackel)
 - Sends media groups (photos/videos) and links to configured Telegram chat
 - Rate-limits Telegram API calls and retries failed HTTP requests
@@ -77,16 +77,15 @@ ghci dog-bot.hs
 
 Tests also run in CI (`ci.yml`) on every push.
 
-**Test fixtures:**
-- `fixtures/search.html` - Search results page (150 entries)
-- `fixtures/no-video.html` - Entry without video
-- `fixtures/video-direct.html` - Entry with direct video link
-- `fixtures/video-youtube.html` - Entry with YouTube embed
-- `fixtures/pics.html` - Entry with multiple pictures
+**Test fixtures** (raw Latin-1 responses, layout as of the site's 2026-12 redesign):
+- `fixtures/search.html` - Search results page 1 (100 cards)
+- `fixtures/detail-video-direct.html` - Entry with an mp4 video
+- `fixtures/detail-video-youtube.html` - Entry with a YouTube video
+- `fixtures/detail-plz.html` - Entry without video, with PLZ/Ort and all temperament chips
 
 **Test coverage:**
-- Entry parsing from search results
-- Detail extraction (title, pictures, videos, profile attributes)
+- Entry parsing from search results, new-entry selection (`newEntries`)
+- Detail extraction (title, pictures, videos, profile attributes), and the full link card for a real listing
 - Race filtering logic
 - Media name extraction
 - Handles both YouTube embeds and direct video URLs
@@ -100,14 +99,15 @@ Tests also run in CI (`ci.yml`) on every push.
 
 **Key components:**
 
-1. **Entry scraping** (`loadEntries`)
-   - Fetches search results from hardcoded tiervermittlung.de URL (filtered for female dogs, 3-15 months)
-   - Parses HTML with taggy-lens to extract date and link for each listing
-   - Returns list of `Entry` records (date + link)
+1. **Entry scraping** (`loadNewEntries`, `loadEntries`)
+   - Fetches search result pages (`&nh=N`, 100 cards each) from the hardcoded URL (female dogs, 3-15 months) until a page has nothing newer than `last-id.txt`, at most `maxPages`
+   - Each `div.card` yields an `Entry` (listing id + detail link); the cards carry no date, which is why the bot tracks ids
+   - Sends oldest first and writes `last-id.txt` after each entry (not in dry runs); without the file it records the newest id and sends nothing
+   - Fails the run when page 1 has no cards, a detail page has no profile, or any entry failed, so layout changes show up as red runs
 
 2. **Detail extraction** (`loadDetailsAndExtract`)
    - Fetches individual dog listing page
-   - Extracts: title, photos, videos (YouTube/direct), profile attributes, description
+   - Extracts: title (`.Daten_Item_H1`), photos and videos (`a.swipebox`, `rel` = none/`video`/`youtube`), profile (`#daten`, `<b>Key:</b> value` pairs; `Rasse/Gattung` is stored as `Rasse`), temperament chips (`.dk-eig`)
    - Returns `Details` record with all parsed information
 
 3. **Filtering** (`checkDetail`)
@@ -209,9 +209,9 @@ Edit `forbiddenKeywords` list in `checkDetail` function. Matching is case-insens
 ## GitHub Actions
 
 **run-bot-haskell.yml:**
-- Schedule: Daily at 3:30 AM UTC
+- Schedule: Daily at 3:30 AM UTC (GitHub often starts it hours late; harmless, since state is the last id, not a date)
 - Manual trigger: `workflow_dispatch`
-- Builds (typechecks), then runs `nix run` with secrets from GitHub
+- Builds (typechecks), runs `nix run` with secrets from GitHub, then commits `last-id.txt` (`[skip ci]`), also after a failed run
 
 **upgrade.yml:**
 - Schedule: Daily at 2:30 AM UTC (staggered an hour before the bot run)
@@ -232,4 +232,6 @@ Edit `forbiddenKeywords` list in `checkDetail` function. Matching is case-insens
 
 4. **Hardcoded rate limiting**: Telegram API rate limit hardcoded to 1 request per 5 seconds (conservative to avoid hitting limits).
 
-5. **Result symlink**: `nix build` creates `result` symlink in repo root (gitignored).
+5. **Bare `<br>`**: taggy nests everything after an unclosed `<br>` inside it, so `extractProfileAttrs` rewrites them to `<br/>` before parsing.
+
+6. **Result symlink**: `nix build` creates `result` symlink in repo root (gitignored).
