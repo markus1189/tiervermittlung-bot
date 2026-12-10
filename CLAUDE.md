@@ -218,7 +218,7 @@ Edit `forbiddenKeywords` list in `checkDetail` function. Matching is case-insens
 
 **upgrade.yml:**
 - Schedule: Daily at 2:30 AM UTC
-- Auto-updates flake.lock, builds, and commits changes
+- Auto-updates flake.lock, builds, runs the tests, then commits and pushes (rebasing over the bot's state commits)
 - Ensures dependencies stay current
 
 **ci.yml:**

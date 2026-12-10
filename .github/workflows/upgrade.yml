@@ -5,14 +5,16 @@ on:
   workflow_dispatch:
 concurrency:
   group: flake-update
+permissions:
+  contents: write
 jobs:
    upgrades:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0
-    - uses: cachix/install-nix-action@v31
+    - uses: cachix/install-nix-action@v32
       with:
         nix_path: nixpkgs=channel:nixos-unstable
     - name: configure git
@@ -23,6 +25,12 @@ jobs:
       run: |
         nix flake update
         nix build
-    - run: |
-        git add .
-        git commit -m "Flake Update" && git push origin || echo "nothing to do"
+        ./result/bin/dog-bot test
+    # The bot pushes its state commit to main too, so rebase before pushing.
+    - name: commit and push
+      run: |
+        git add flake.lock
+        git diff --cached --quiet && exit 0
+        git commit -m "Flake Update"
+        git pull --rebase
+        git push
