@@ -398,7 +398,7 @@ extractDetails detailUri body = Details detailUri (extractTitle body) (extractPi
 -- bare <br> inside it (up to the end of the page), so close them first.
 extractProfileAttrs :: Lazy.Text -> Map Text Text
 extractProfileAttrs body =
-  Map.fromList . pairs $ Lazy.replace "<br>" "<br/>" body ^.. html . to universe . traverse . element . filteredBy (matchId "daten") . Taggy.children . traverse
+  Map.fromList . pairs $ Lazy.replace "<br>" "<br/>" (dropBlocks "style" (dropBlocks "script" body)) ^.. html . to universe . traverse . element . filteredBy (matchId "daten") . Taggy.children . traverse
   where
     isKey = \case
       NodeElement e -> e ^. Taggy.name == "b"
@@ -419,6 +419,15 @@ extractProfileAttrs body =
     renameKey = \case
       "Rasse/Gattung" -> "Rasse"
       k -> k
+
+-- Works on the raw text because inline JS contains HTML strings that could confuse the parser.
+dropBlocks :: Lazy.Text -> Lazy.Text -> Lazy.Text
+dropBlocks tag = go
+  where
+    close = "</" <> tag <> ">"
+    go t = case Lazy.breakOn ("<" <> tag) t of
+      (before, "") -> before
+      (before, block) -> before <> go (Lazy.drop (Lazy.length close) (snd (Lazy.breakOn close block)))
 
 extractAttributes :: Lazy.Text -> Maybe Text
 extractAttributes body =
@@ -588,6 +597,10 @@ unitTests =
         Map.keys (detailsProfile d) @?= ["Alter", "Aufenthalt", "Bundesland", "Geschlecht", "Größe", "Land", "Name", "PLZ/Ort", "Rasse", "Tierart"]
         linkMessage d
           @?= "🐕 <b>Abeja - verspielte Junghündin</b>\n🐾 Rhodesian-Ridgeback-Mix\n🎂 10 Monate  •  📏 über 50 cm\n📍 Tierheim, 35102 Lohra-Reimershausen, Deutschland\n✨ kinderlieb, für Familien geeignet, für Senioren geeignet, für Hundeanfänger geeignet, für behinderte Menschen geeignet, verträglich mit Rüden, verträglich mit Hündinnen, verträglich mit Katzen\nhttps://www.tiervermittlung.de/details.pl?IDin=2952437",
+      testCase "Location leaves out the map dialog's inline CSS and JS" $ do
+        d <- extractDetails "u" <$> fixture "detail-map-card.html"
+        Map.lookup "PLZ/Ort" (detailsProfile d) @?= Just "96317 Kronach"
+        Map.size (detailsProfile d) @?= 10,
       testCase "Extract picture base name" $ do
         mediaName "https://www.tiervermittlung.de/cgi-bin/haustier/items/1492551/pics/j1492551-2.pic" @?= "j1492551-2.pic",
       testCase "Link message includes profile fields" $ do
